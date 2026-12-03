@@ -1,97 +1,245 @@
+import json
+from pathlib import Path
+
+import numpy as np
 import torch
-import torch.nn as nn
+import torch.nn.functional as F
 from torch.utils.data import Dataset
 
-class BilingualDataset(Dataset):
+IGNORE_INDEX = -100
+IM_START = "<|im_start|>"
+IM_END = "<|im_end|>"
 
-    def __init__(self, ds, tokenizer_src, tokenizer_tgt, src_lang, tgt_lang, seq_len):
-        super().__init__()
+
+def format_chat(messages, add_generation_prompt: bool = False) -> str:
+    """Renders a list of {'role','content'} dicts as ChatML text (SmolLM2 style)."""
+    text = ""
+    for m in messages:
+        text += f"{IM_START}{m['role']}\n{m['content'].strip()}{IM_END}\n"
+    if add_generation_prompt:
+        text += f"{IM_START}assistant\n"
+    return text
+
+
+def encode_text(tokenizer, text: str):
+    return tokenizer.encode(text, add_special_tokens=False).ids
+
+
+class PackedCausalDataset(Dataset):
+    """Pretrain dataset: reads memory-mapped uint16 token shards that were packed as
+    one continuous stream. Shard length must be a multiple of (seq_len + 1) so each
+    sample is input chunk[:-1] with labels chunk[1:] (next-token targets)."""
+
+    def __init__(self, shard_paths, seq_len: int):
         self.seq_len = seq_len
-
-        self.ds = ds
-        self.tokenizer_src = tokenizer_src
-        self.tokenizer_tgt = tokenizer_tgt
-        self.src_lang = src_lang
-        self.tgt_lang = tgt_lang
-
-        self.sos_token = torch.tensor([tokenizer_tgt.token_to_id("[SOS]")], dtype=torch.int64)
-        self.eos_token = torch.tensor([tokenizer_tgt.token_to_id("[EOS]")], dtype=torch.int64)
-        self.pad_token = torch.tensor([tokenizer_tgt.token_to_id("[PAD]")], dtype=torch.int64)
-        self.pad_token_id = tokenizer_tgt.token_to_id("[PAD]")  # Store the integer ID for padding
-        self.sos_token_id = tokenizer_tgt.token_to_id("[SOS]")  # Fixed: was swapped with EOS
-        self.eos_token_id = tokenizer_tgt.token_to_id("[EOS]")  # Fixed: was swapped with SOS
+        self.shards = [np.load(p, mmap_mode="r") for p in shard_paths]
+        self.offsets = [0]
+        for s in self.shards:
+            assert len(s) % (seq_len + 1) == 0, f"bad shard length {len(s)}"
+            self.offsets.append(self.offsets[-1] + len(s) // (seq_len + 1))
+        self.num_samples = self.offsets[-1]
 
     def __len__(self):
-        return len(self.ds)
+        return self.num_samples
 
     def __getitem__(self, idx):
-        src_target_pair = self.ds[idx]
-        src_text = src_target_pair[self.src_lang]
-        tgt_text = src_target_pair[self.tgt_lang]
+        for j in range(len(self.shards)):
+            if idx < self.offsets[j + 1]:
+                local = idx - self.offsets[j]
+                start = local * (self.seq_len + 1)
+                chunk = self.shards[j][start : start + self.seq_len + 1]
+                chunk = torch.from_numpy(chunk.astype(np.int64))
+                return {"input_ids": chunk[:-1], "labels": chunk[1:]}
+        raise IndexError(idx)
 
-        # Transform the text into tokens
-        enc_input_tokens = self.tokenizer_src.encode(src_text).ids
-        dec_input_tokens = self.tokenizer_tgt.encode(tgt_text).ids
 
-        # Truncate if tokens are too long
-        # For encoder: reserve 2 tokens for SOS and EOS
-        # For decoder: reserve 1 token for SOS (EOS goes in label)
-        if len(enc_input_tokens) > self.seq_len - 2:
-            enc_input_tokens = enc_input_tokens[:self.seq_len - 2]
-        if len(dec_input_tokens) > self.seq_len - 1:
-            dec_input_tokens = dec_input_tokens[:self.seq_len - 1]
+class ChatSFTDataset(Dataset):
+    """SFT dataset from a jsonl of {'messages': [...]} conversations, formatted as
+    ChatML. Loss is applied only where the *target* token (position i+1) belongs to
+    an assistant turn; everything else is IGNORE_INDEX."""
 
-        # Add sos, eos and padding to each sentence
-        enc_num_padding_tokens = self.seq_len - len(enc_input_tokens) - 2  # We will add <s> and </s>
-        # We will only add <s>, and </s> only on the label
-        dec_num_padding_tokens = self.seq_len - len(dec_input_tokens) - 1
+    def __init__(self, path, tokenizer, max_len: int):
+        self.max_len = max_len
+        self.examples = []
+        rows = _read_jsonl(path)
+        for row in rows:
+            messages = _fit_messages(row["messages"], tokenizer, max_len)
+            ids, mask = _encode_conversation(tokenizer, messages)
+            if len(ids) < 3 or len(ids) > max_len:
+                continue
+            input_ids = ids[:-1]
+            labels = [
+                ids[i + 1] if mask[i + 1] else IGNORE_INDEX
+                for i in range(len(ids) - 1)
+            ]
+            if not any(l != IGNORE_INDEX for l in labels):
+                continue
+            self.examples.append((input_ids, labels))
 
-        # Add <s> and </s> token
-        encoder_input = torch.cat(
-            [
-                torch.tensor([self.sos_token_id], dtype=torch.int64),
-                torch.tensor(enc_input_tokens, dtype=torch.int64),
-                torch.tensor([self.eos_token_id], dtype=torch.int64),
-                torch.tensor([self.pad_token_id] * enc_num_padding_tokens, dtype=torch.int64),
-            ],
-            dim=0,
-        )
+    def __len__(self):
+        return len(self.examples)
 
-        # Add only <s> token
-        decoder_input = torch.cat(
-            [
-                torch.tensor([self.sos_token_id], dtype=torch.int64),
-                torch.tensor(dec_input_tokens, dtype=torch.int64),
-                torch.tensor([self.pad_token_id] * dec_num_padding_tokens, dtype=torch.int64),
-            ],
-            dim=0,
-        )
-
-        # Add only </s> token
-        label = torch.cat(
-            [
-                torch.tensor(dec_input_tokens, dtype=torch.int64),
-                torch.tensor([self.eos_token_id], dtype=torch.int64),
-                torch.tensor([self.pad_token_id] * dec_num_padding_tokens, dtype=torch.int64),
-            ],
-            dim=0,
-        )
-
-        # Double check the size of the tensors to make sure they are all seq_len long
-        assert encoder_input.size(0) == self.seq_len
-        assert decoder_input.size(0) == self.seq_len
-        assert label.size(0) == self.seq_len
-
+    def __getitem__(self, idx):
+        input_ids, labels = self.examples[idx]
         return {
-            "encoder_input": encoder_input,  # (seq_len)
-            "decoder_input": decoder_input,  # (seq_len)
-            "encoder_mask": (encoder_input != self.pad_token_id).unsqueeze(0).unsqueeze(0).int(), # (1, 1, seq_len)
-            "decoder_mask": (decoder_input != self.pad_token_id).unsqueeze(0).int() & causal_mask(decoder_input.size(0)), # (1, seq_len) & (1, seq_len, seq_len),
-            "label": label,  # (seq_len)
-            "src_text": src_text,
-            "tgt_text": tgt_text,
+            "input_ids": torch.tensor(input_ids, dtype=torch.long),
+            "labels": torch.tensor(labels, dtype=torch.long),
         }
-    
-def causal_mask(size):
-    mask = torch.triu(torch.ones((1, size, size)), diagonal=1).type(torch.int)
-    return mask == 0
+
+
+class DPODataset(Dataset):
+    """DPO dataset from a jsonl of {'messages': [...], 'chosen': str, 'rejected': str}.
+    Returns full sequences (prompt+completion) with labels covering only completion
+    tokens, for chosen and rejected separately."""
+
+    def __init__(self, path, tokenizer, max_len: int):
+        self.examples = []
+        rows = _read_jsonl(path)
+        for row in rows:
+            messages = _fit_messages(row["messages"], tokenizer, max_len)
+            prompt_ids = encode_text(
+                tokenizer, format_chat(messages, add_generation_prompt=True)
+            )
+            chosen_ids = encode_text(
+                tokenizer, row["chosen"].strip() + IM_END + "\n"
+            )
+            rejected_ids = encode_text(
+                tokenizer, row["rejected"].strip() + IM_END + "\n"
+            )
+            if len(chosen_ids) == 0 or len(rejected_ids) == 0:
+                continue
+            if len(prompt_ids) + max(len(chosen_ids), len(rejected_ids)) > max_len:
+                continue
+            self.examples.append((prompt_ids, chosen_ids, rejected_ids))
+
+    def __len__(self):
+        return len(self.examples)
+
+    def __getitem__(self, idx):
+        prompt_ids, chosen_ids, rejected_ids = self.examples[idx]
+        return {
+            "chosen": _prompt_completion_example(prompt_ids, chosen_ids),
+            "rejected": _prompt_completion_example(prompt_ids, rejected_ids),
+        }
+
+
+def _prompt_completion_example(prompt_ids, completion_ids):
+    full = prompt_ids + completion_ids
+    input_ids = full[:-1]
+    labels = [
+        full[i + 1] if (i + 1) >= len(prompt_ids) else IGNORE_INDEX
+        for i in range(len(full) - 1)
+    ]
+    return {
+        "input_ids": torch.tensor(input_ids, dtype=torch.long),
+        "labels": torch.tensor(labels, dtype=torch.long),
+    }
+
+
+def _fit_messages(messages, tokenizer, max_len):
+    """Keeps the system message and drops the oldest turns until the conversation
+    fits in max_len tokens."""
+    messages = [dict(m) for m in messages if m.get("content")]
+    def total_len(msgs):
+        return len(_encode_conversation(tokenizer, msgs)[0])
+    if total_len(messages) <= max_len:
+        return messages
+    system = [m for m in messages if m["role"] == "system"][:1]
+    non_system = [m for m in messages if m["role"] != "system"]
+    msgs = system + non_system
+    while len(msgs) > 2 and total_len(msgs) > max_len:
+        msgs = system + msgs[len(system) + 1 :]
+    return msgs
+
+
+def _encode_conversation(tokenizer, messages):
+    """Tokenizes each message separately and concatenates, tracking which token
+    positions belong to assistant turns."""
+    ids, mask = [], []
+    for m in messages:
+        part_ids = encode_text(
+            tokenizer, f"{IM_START}{m['role']}\n{m['content'].strip()}{IM_END}\n"
+        )
+        ids.extend(part_ids)
+        mask.extend([m["role"] == "assistant"] * len(part_ids))
+    return ids, mask
+
+
+def _read_jsonl(path):
+    rows = []
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if line:
+                rows.append(json.loads(line))
+    return rows
+
+
+def collate_pretrain(batch):
+    return {
+        "input_ids": torch.stack([b["input_ids"] for b in batch]),
+        "labels": torch.stack([b["labels"] for b in batch]),
+    }
+
+
+def collate_chat(batch, pad_id: int):
+    max_len = max(b["input_ids"].size(0) for b in batch)
+    input_ids, labels = [], []
+    for b in batch:
+        n = b["input_ids"].size(0)
+        pad = max_len - n
+        input_ids.append(
+            torch.cat([b["input_ids"], torch.full((pad,), pad_id, dtype=torch.long)])
+        )
+        labels.append(
+            torch.cat([b["labels"], torch.full((pad,), IGNORE_INDEX, dtype=torch.long)])
+        )
+    return {"input_ids": torch.stack(input_ids), "labels": torch.stack(labels)}
+
+
+def collate_dpo(batch, pad_id: int):
+    all_seqs = [b[key]["input_ids"] for b in batch for key in ("chosen", "rejected")]
+    max_len = max(s.size(0) for s in all_seqs)
+
+    def pad_batch(key):
+        seqs = [b[key]["input_ids"] for b in batch]
+        lbls = [b[key]["labels"] for b in batch]
+        padded_ids, padded_labels = [], []
+        for s, l in zip(seqs, lbls):
+            pad = max_len - s.size(0)
+            padded_ids.append(
+                torch.cat([s, torch.full((pad,), pad_id, dtype=torch.long)])
+            )
+            padded_labels.append(
+                torch.cat([l, torch.full((pad,), IGNORE_INDEX, dtype=torch.long)])
+            )
+        return torch.stack(padded_ids), torch.stack(padded_labels)
+
+    c_ids, c_labels = pad_batch("chosen")
+    r_ids, r_labels = pad_batch("rejected")
+    return {
+        "chosen_input_ids": c_ids,
+        "chosen_labels": c_labels,
+        "rejected_input_ids": r_ids,
+        "rejected_labels": r_labels,
+    }
+
+
+def sequence_logps(logits, labels, chunk: int = 256):
+    """Per-sequence log-probability of the label tokens, computed in chunks with the
+    fused cross-entropy kernel so a full [seq, vocab] float32 log_softmax is never
+    materialized (keeps DPO within 8GB)."""
+    losses = []
+    for s in range(0, logits.size(1), chunk):
+        lg = logits[:, s : s + chunk].float()
+        lb = labels[:, s : s + chunk]
+        nll = F.cross_entropy(
+            lg.reshape(-1, lg.size(-1)),
+            lb.reshape(-1),
+            reduction="none",
+            ignore_index=IGNORE_INDEX,
+        )
+        losses.append(nll.view(lb.shape))
+    nll = torch.cat(losses, dim=1)
+    mask = labels.ne(IGNORE_INDEX)
+    return -(nll * mask).sum(-1), mask

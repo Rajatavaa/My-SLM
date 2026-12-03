@@ -1,82 +1,41 @@
-import os
-import torch
-import torch.nn as nn
-from torch.amp import autocast, GradScaler
-from torch.optim.lr_scheduler import LambdaLR
-from torch.utils.tensorboard import SummaryWriter
-from torch.utils.data import DataLoader, Dataset, random_split
-import torchmetrics
-import random
-from model import transformer_work
-from config import get_config, get_weights_file_path
-from tqdm import tqdm
-from warnings import filterwarnings
-
-from dataset import BilingualDataset, causal_mask
-from datasets import load_dataset
-from datasets import Dataset as HFDataset
-from tokenizers.trainers import BpeTrainer
-from tokenizers.pre_tokenizers import ByteLevel
-from tokenizers.decoders import ByteLevel as ByteLevelDecoder
-from tokenizers.models import BPE
-from tokenizers import Tokenizer
-from pathlib import Path
+﻿import argparse
 import math
+import sys
+import time
+from functools import partial
+from pathlib import Path
 
+import torch
 
-def greedy_decode(
-    model,
-    source,
-    source_mask,
-    tokenizer_src,
-    tokenizer_tgt,
-    max_len,
-    device,
-    repetition_penalty: float = 1.2,
-):
-    sos_idx = tokenizer_tgt.token_to_id("[SOS]")
-    eos_idx = tokenizer_tgt.token_to_id("[EOS]")
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(errors="replace")
+import torch.nn.functional as F
+from torch.amp import GradScaler, autocast
+from torch.utils.data import DataLoader
+from torch.utils.tensorboard import SummaryWriter
+from tqdm import tqdm
 
-    # Precompute the encoder output and reuse it for every step
-    encoder_output = model.encode(source, source_mask)
-    # Initialize the decoder input with the sos token
-    decoder_input = torch.empty(1, 1).fill_(sos_idx).type_as(source).to(device).long()
-    while True:
-        if decoder_input.size(1) == max_len:
-            break
-
-        # build mask for target
-        decoder_mask = causal_mask(decoder_input.size(1)).type_as(source_mask).to(device)
-
-        # calculate output
-        out = model.decode(decoder_input, encoder_output, source_mask, decoder_mask)
-
-        # get next token
-        prob = model.project(out[:, -1])
-        if decoder_input.size(1) > 1:
-            for token_id in decoder_input[:, 1:].unique().tolist():
-                prob[:, token_id] -= repetition_penalty
-        _, next_word = torch.max(prob, dim=1)
-        decoder_input = torch.cat(
-            [
-                decoder_input,
-                torch.empty(1, 1).type_as(source).fill_(next_word.item()).to(device).long(),
-            ],
-            dim=1,
-        )
-
-        if next_word == eos_idx:
-            break
-
-    return decoder_input.squeeze(0)
+from chat import generate
+from config import get_config
+from dataset import (
+    DPODataset,
+    PackedCausalDataset,
+    ChatSFTDataset,
+    IGNORE_INDEX,
+    collate_chat,
+    collate_dpo,
+    collate_pretrain,
+    sequence_logps,
+)
+from model import create_model
 
 
 class WarmupCosineScheduler:
-    def __init__(self, optimizer, warmup_steps, max_lr, total_steps, current_step=0):
+    def __init__(self, optimizer, warmup_steps, max_lr, total_steps, min_lr, current_step=0):
         self.optimizer = optimizer
         self.warmup_steps = warmup_steps
         self.max_lr = max_lr
-        self.min_lr = max_lr * 0.01
+        self.min_lr = min_lr
         self.total_steps = total_steps
         self.current_step = current_step
 
@@ -84,12 +43,9 @@ class WarmupCosineScheduler:
         if self.current_step < self.warmup_steps:
             lr = self.max_lr * (self.current_step / max(1, self.warmup_steps))
         else:
-            progress = (self.current_step - self.warmup_steps) / max(
-                1, self.total_steps - self.warmup_steps
-            )
-            lr = self.min_lr + (self.max_lr - self.min_lr) * 0.5 * (
-                1 + math.cos(math.pi * progress)
-            )
+            progress = (self.current_step - self.warmup_steps) / max(1, self.total_steps - self.warmup_steps)
+            progress = min(1.0, max(0.0, progress))
+            lr = self.min_lr + (self.max_lr - self.min_lr) * 0.5 * (1 + math.cos(math.pi * progress))
         for pg in self.optimizer.param_groups:
             pg["lr"] = lr
 
@@ -108,454 +64,423 @@ class WarmupCosineScheduler:
         self._update_lr()
 
 
-def run_validation(
-    model,
-    validation_ds,
-    tokenizer_src,
-    tokenizer_tgt,
-    max_len,
-    device,
-    print_msg,
-    global_step,
-    writer,
-    num_examples=2,
-):
-    model.eval()
-    count = 0
+def load_tokenizer(config):
+    from tokenizers import Tokenizer
 
-    source_texts = []
-    expected = []
-    predicted = []
-
-    try:
-        # get the console window width
-        with os.popen("stty size", "r") as console:
-            _, console_width = console.read().split()
-            console_width = int(console_width)
-    except:
-        # If we can't get the console width, use 80 as default
-        console_width = 80
-
-    with torch.no_grad():
-        for batch in validation_ds:
-            count += 1
-            encoder_input = batch["encoder_input"].to(device).long()  # (b, seq_len)
-            encoder_mask = batch["encoder_mask"].to(device)  # (b, 1, 1, seq_len)
-
-            # check that the batch size is 1
-            assert encoder_input.size(0) == 1, "Batch size must be 1 for validation"
-
-            model_out = greedy_decode(
-                model,
-                encoder_input,
-                encoder_mask,
-                tokenizer_src,
-                tokenizer_tgt,
-                max_len,
-                device,
-            )
-
-            source_text = batch["src_text"][0]
-            target_text = batch["tgt_text"][0]
-            model_out_text = tokenizer_tgt.decode(model_out.detach().cpu().numpy())
-
-            source_texts.append(source_text)
-            expected.append(target_text)
-            predicted.append(model_out_text)
-
-            # Print the source, target and model output
-            print_msg("-" * console_width)
-            print_msg(f"{f'SOURCE: ':>12}{source_text}")
-            print_msg(f"{f'TARGET: ':>12}{target_text}")
-            print_msg(f"{f'PREDICTED: ':>12}{model_out_text}")
-
-            if count == num_examples:
-                print_msg("-" * console_width)
-                break
-
-    if writer:
-        # Evaluate the character error rate
-        # Compute the char error rate
-        metric = torchmetrics.CharErrorRate()
-        cer = metric(predicted, expected)
-        writer.add_scalar("validation cer", cer, global_step)
-        writer.flush()
-
-        # Compute the word error rate
-        metric = torchmetrics.WordErrorRate()
-        wer = metric(predicted, expected)
-        writer.add_scalar("validation wer", wer, global_step)
-        writer.flush()
-
-        # Compute the BLEU metric
-        metric = torchmetrics.BLEUScore()
-        bleu = metric(predicted, expected)
-        writer.add_scalar("validation BLEU", bleu, global_step)
-        writer.flush()
-
-
-def get_all_sentences(ds, lang):
-    for items in ds:
-        yield items[lang]
-
-
-def get_tokenizer_load(config, ds, lang):
-    tokenizer_path = Path(config["tokenizer_file"].format(lang))
-    if not Path.exists(tokenizer_path):
-        # WordLevel requires a vocab dict; provide an empty dict to be populated by the trainer
-        tokenizer = Tokenizer(BPE(unk_token="[UNK]"))
-        tokenizer.pre_tokenizer = ByteLevel(add_prefix_space=False)
-        trainer = BpeTrainer(
-            special_tokens=["[UNK]", "[PAD]", "[SOS]", "[EOS]"], min_frequency=2, vocab_size=30000
+    path = Path(config["tokenizer_file"])
+    if not path.exists():
+        raise FileNotFoundError(
+            f"{path} not found. Run `python prepare_data.py` first to download the tokenizer and build data/."
         )
-        tokenizer.train_from_iterator(get_all_sentences(ds, lang), trainer=trainer)
-        tokenizer.decoder = ByteLevelDecoder()
-        tokenizer.save(str(tokenizer_path))
-    else:
-        tokenizer = Tokenizer.from_file(str(tokenizer_path))
-        tokenizer.decoder = ByteLevelDecoder()
-    return tokenizer
+    return Tokenizer.from_file(str(path))
 
 
-def get_ds(config):
-    ds_raw: HFDataset = load_dataset("json", data_files="BanglaNMT/train.jsonl", split="train")  # type: ignore
-    ds_raw = ds_raw.shuffle(seed=42)  # Properly shuffle the HuggingFace dataset
-    original_size = len(ds_raw)
-
-    def filter_quality(example):
-        src_words = len(example[config["lang_src"]].split())
-        tgt_words = len(example[config["lang_tgt"]].split())
-        return src_words >= 3 and tgt_words >= 3
-
-    ds_raw = ds_raw.filter(filter_quality)
-    print(
-        f"Dataset filtered from {original_size} to {len(ds_raw)} rows (removed samples with <3 words)"
-    )
-
-    max_dataset_size = config.get("max_dataset_size", 500000)
-    if len(ds_raw) > max_dataset_size:
-        ds_raw = ds_raw.select(range(max_dataset_size))
-        print(f"Dataset limited to {len(ds_raw)} rows")
-    else:
-        print(f"Using all {len(ds_raw)} filtered rows (no limiting needed)")
-
-    tokenizer_src = get_tokenizer_load(config, ds_raw, config["lang_src"])
-    tokenizer_tgt = get_tokenizer_load(config, ds_raw, config["lang_tgt"])
-
-    # Use the limited dataset for training
-    train_ds_raw = ds_raw
-    val_ds_raw: HFDataset = load_dataset(
-        "json", data_files="BanglaNMT/validation.jsonl", split="train"
-    )  # type: ignore
-
-    print(f"Training dataset: {len(train_ds_raw)} rows")
-    print(f"Validation dataset: {len(val_ds_raw)} rows")
-
-    train_ds = BilingualDataset(
-        train_ds_raw,
-        tokenizer_src,
-        tokenizer_tgt,
-        config["lang_src"],
-        config["lang_tgt"],
-        config["seq_len"],
-    )
-    val_ds = BilingualDataset(
-        val_ds_raw,
-        tokenizer_src,
-        tokenizer_tgt,
-        config["lang_src"],
-        config["lang_tgt"],
-        config["seq_len"],
-    )
-
-    # Find the maximum length of each sentence in the source and target sentence
-    max_len_src = 0
-    max_len_tgt = 0
-
-    for item in ds_raw:
-        src_ids = tokenizer_src.encode(item[config["lang_src"]]).ids
-        tgt_ids = tokenizer_tgt.encode(item[config["lang_tgt"]]).ids
-        max_len_src = max(max_len_src, len(src_ids))
-        max_len_tgt = max(max_len_tgt, len(tgt_ids))
-
-    print(f"Max length of source sentence: {max_len_src}")
-    print(f"Max length of target sentence: {max_len_tgt}")
-
-    train_dataloader = DataLoader(train_ds, batch_size=config["batch_size"], shuffle=True)
-    val_dataloader = DataLoader(val_ds, batch_size=1, shuffle=True)
-
-    return train_dataloader, val_dataloader, tokenizer_src, tokenizer_tgt
-
-
-def get_model(config, src_vocab_len, tgt_vocab_len):
-    model = transformer_work(
-        src_vocab_len,
-        tgt_vocab_len,
-        config["seq_len"],
-        config["seq_len"],
-        config["d_model"],
-    )
+def build_model(config, device, compile_model=True):
+    model = create_model(config).to(device)
+    if compile_model and hasattr(torch, "compile"):
+        model = torch.compile(model)
     return model
 
 
-def get_latest_checkpoint(config):
-    """Find the latest checkpoint file based on global_step."""
-    model_folder = f"{config['datasource']}_{config['model_folder']}"
-    checkpoint_dir = Path(model_folder)
+def load_init_checkpoint(model, path, device):
+    if not path:
+        return
+    if not Path(path).exists():
+        print(f"WARNING: init_from checkpoint '{path}' not found; starting fresh")
+        return
+    print(f"Initializing from {path}")
+    state = torch.load(path, map_location=device, weights_only=False)
+    state_dict = state["model_state_dict"] if "model_state_dict" in state else state
+    if any(k.startswith("_orig_mod.") for k in state_dict):
+        state_dict = {k.replace("_orig_mod.", ""): v for k, v in state_dict.items()}
+    model.load_state_dict(state_dict, strict=True)
 
+
+def load_optimizer(config, model):
+    decay, no_decay = [], []
+    for name, param in model.named_parameters():
+        if not param.requires_grad:
+            continue
+        (no_decay if param.ndim < 2 else decay).append(param)
+    return torch.optim.AdamW(
+        [
+            {"params": decay, "weight_decay": config["weight_decay"]},
+            {"params": no_decay, "weight_decay": 0.0},
+        ],
+        lr=config["lr"],
+        betas=tuple(config["betas"]),
+        eps=1e-8,
+    )
+
+
+def save_checkpoint(path, model, optimizer, scheduler, scaler, global_step, epoch, best_val_loss, config):
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    torch.save(
+        {
+            "model_state_dict": model.state_dict(),
+            "optimizer_state_dict": optimizer.state_dict(),
+            "scheduler_state_dict": scheduler.state_dict(),
+            "scaler_state_dict": scaler.state_dict(),
+            "global_step": global_step,
+            "epoch": epoch,
+            "best_val_loss": best_val_loss,
+            "stage": config["stage"],
+            "config": {k: v for k, v in config.items()},
+        },
+        path,
+    )
+
+
+def get_latest_checkpoint(config):
+    checkpoint_dir = Path(config["weights_dir"])
+    latest, latest_step = None, -1
     if not checkpoint_dir.exists():
         return None
-
-    latest_checkpoint = None
-    latest_step = -1
-
-    # Look for all checkpoint files
-    for checkpoint_file in checkpoint_dir.glob("*.pt"):
+    for ckpt in checkpoint_dir.glob(f"{config['stage']}_*.pt"):
         try:
-            state = torch.load(checkpoint_file, map_location="cpu")
-            if "global_step" in state:
-                step = state["global_step"]
-                if step > latest_step:
-                    latest_step = step
-                    latest_checkpoint = checkpoint_file
-        except Exception as e:
-            print(f"Warning: Could not load {checkpoint_file}: {e}")
+            state = torch.load(ckpt, map_location="cpu", weights_only=False)
+            step = state.get("global_step", -1)
+            if step > latest_step:
+                latest_step, latest = step, ckpt
+        except Exception:
             continue
-
-    if latest_checkpoint:
-        return str(latest_checkpoint)
-    return None
+    return str(latest) if latest else None
 
 
-def train_model(config):
+def build_dataloaders(config, tokenizer):
+    data_dir = Path(config["data_dir"])
+    pad_id = tokenizer.token_to_id("<|im_end|>") or 0
+
+    if config["stage"] == "pretrain":
+        train_shards = sorted(data_dir.glob("pretrain_train_shard_*.npy"))
+        val_shards = sorted(data_dir.glob("pretrain_val_shard_*.npy"))
+        if not train_shards:
+            raise FileNotFoundError(
+                "No pretrain shards in data/. Run `python prepare_data.py --stage pretrain` first."
+            )
+        train_ds = PackedCausalDataset([str(p) for p in train_shards], config["seq_len"])
+        val_ds = PackedCausalDataset([str(p) for p in val_shards], config["seq_len"]) if val_shards else None
+        collate = collate_pretrain
+        workers = config.get("num_workers_pretrain", 2)
+    elif config["stage"] == "sft":
+        train_ds = ChatSFTDataset(data_dir / "sft_train.jsonl", tokenizer, config["seq_len"])
+        val_ds = ChatSFTDataset(data_dir / "sft_val.jsonl", tokenizer, config["seq_len"])
+        collate = partial(collate_chat, pad_id=pad_id)
+        workers = 0
+    elif config["stage"] == "dpo":
+        train_ds = DPODataset(data_dir / "dpo_train.jsonl", tokenizer, config["seq_len"])
+        val_ds = DPODataset(data_dir / "dpo_val.jsonl", tokenizer, config["seq_len"])
+        collate = partial(collate_dpo, pad_id=pad_id)
+        workers = 0
+    else:
+        raise ValueError(config["stage"])
+
+    train_loader = DataLoader(
+        train_ds,
+        batch_size=config["batch_size"],
+        shuffle=True,
+        drop_last=True,
+        collate_fn=collate,
+        num_workers=workers,
+        pin_memory=True,
+    )
+    val_loader = (
+        DataLoader(val_ds, batch_size=config["batch_size"], shuffle=False, collate_fn=collate, num_workers=0)
+        if val_ds is not None and len(val_ds) > 0
+        else None
+    )
+    print(f"dataset: train {len(train_ds)} samples, val {len(val_ds) if val_ds else 0} samples")
+    return train_loader, val_loader
+
+
+def lm_loss(logits, labels, vocab_size):
+    return F.cross_entropy(
+        logits.view(-1, vocab_size), labels.view(-1), ignore_index=IGNORE_INDEX
+    )
+
+
+@torch.no_grad()
+def validate_lm(model, val_loader, vocab_size, device):
+    model.eval()
+    total, count = 0.0, 0
+    for batch in val_loader:
+        input_ids = batch["input_ids"].to(device, non_blocking=True)
+        labels = batch["labels"].to(device, non_blocking=True)
+        with autocast("cuda"):
+            logits, _ = model(input_ids)
+        loss = lm_loss(logits, labels, vocab_size)
+        total += loss.item()
+        count += 1
+    model.train()
+    return total / max(1, count)
+
+
+def dpo_ref_and_policy_logps(model, ref_model, batch):
+    device = next(model.parameters()).device
+    c_ids = batch["chosen_input_ids"].to(device)
+    c_labels = batch["chosen_labels"].to(device)
+    r_ids = batch["rejected_input_ids"].to(device)
+    r_labels = batch["rejected_labels"].to(device)
+    ids = torch.cat([c_ids, r_ids], dim=0)
+    labels = torch.cat([c_labels, r_labels], dim=0)
+
+    with autocast("cuda"):
+        pol_logits, _ = model(ids)
+    pol_logp, pol_mask = sequence_logps(pol_logits.float(), labels)
+    n = c_ids.size(0)
+    pol_c, pol_r = pol_logp[:n], pol_logp[n:]
+
+    with torch.no_grad(), autocast("cuda"):
+        ref_logits, _ = ref_model(ids)
+    ref_logp, ref_mask = sequence_logps(ref_logits.float(), labels)
+    ref_c, ref_r = ref_logp[:n], ref_logp[n:]
+
+    return pol_c, pol_r, ref_c, ref_r
+
+
+def train(config):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"device: {device}")
-    model_folder = f"{config['datasource']}_{config['model_folder']}"
-    Path(model_folder).mkdir(parents=True, exist_ok=True)
+    torch.manual_seed(config["seed"])
 
-    train_dataloader, val_dataloader, tokenizer_src, tokenizer_tgt = get_ds(config)
-    model = get_model(config, tokenizer_src.get_vocab_size(), tokenizer_tgt.get_vocab_size()).to(
-        device
-    )
-    model = torch.compile(model)
+    weights_dir = Path(config["weights_dir"])
+    weights_dir.mkdir(parents=True, exist_ok=True)
+    writer = SummaryWriter(Path(config["runs_dir"]) / config["stage"])
 
-    writer = SummaryWriter(config["experiment_name"])
-    optimizer = torch.optim.Adam(model.parameters(), lr=config["lr"], eps=1e-7)
+    tokenizer = load_tokenizer(config)
+    vocab_size = config["vocab_size"]
+
+    model = build_model(config, device, compile_model=config.get("compile", True))
+    print(f"model params: {model.num_params():,}")
+
+    ref_model = None
+    if config["stage"] == "dpo":
+        ref_model = create_model(config).to(device)
+        load_init_checkpoint(ref_model, config["init_from"], device)
+        ref_model.eval()
+        for p in ref_model.parameters():
+            p.requires_grad_(False)
+
+    if config["stage"] != "pretrain" and config["init_from"]:
+        load_init_checkpoint(model, config["init_from"], device)
+
+    optimizer = load_optimizer(config, model)
     scaler = GradScaler("cuda")
 
-    gradient_accumulation = config.get("gradient_accumulation", 4)
-    warmup_steps = config["warmup_steps"]
-    max_lr = config["lr"]
-    total_training_steps = config.get("total_training_steps", 400000)
+    train_loader, val_loader = build_dataloaders(config, tokenizer)
 
+    steps_per_epoch = max(1, len(train_loader) // config["grad_accum"])
+    total_steps = steps_per_epoch * config["epochs"]
     scheduler = WarmupCosineScheduler(
         optimizer,
-        warmup_steps=warmup_steps,
-        max_lr=max_lr,
-        total_steps=total_training_steps,
-        current_step=0,
+        warmup_steps=config["warmup_steps"],
+        max_lr=config["lr"],
+        total_steps=total_steps,
+        min_lr=config["lr"] * config["min_lr_ratio"],
     )
+    print(f"optimizer steps planned: {total_steps} ({config['epochs']} epochs)")
 
-    initial_epoch = 0
-    global_step = 0
-    batches_to_skip = 0
-    resume_state = None
+    global_step, initial_epoch, batches_to_skip = 0, 0, 0
     best_val_loss = float("inf")
 
-    if config["preload"]:
-        if config["preload"] is True or config["preload"] == "latest":
-            model_filename = get_latest_checkpoint(config)
+    resume_path = get_latest_checkpoint(config)
+    if resume_path:
+        print(f"Resuming from {resume_path}")
+        state = torch.load(resume_path, map_location=device, weights_only=False)
+        state_dict = state["model_state_dict"]
+        ckpt_has_prefix = any(k.startswith("_orig_mod.") for k in state_dict)
+        model_expects_prefix = next(iter(model.state_dict())).startswith("_orig_mod.")
+        if ckpt_has_prefix and not model_expects_prefix:
+            state_dict = {k.replace("_orig_mod.", ""): v for k, v in state_dict.items()}
+        elif not ckpt_has_prefix and model_expects_prefix:
+            state_dict = {"_orig_mod." + k: v for k, v in state_dict.items()}
+        model.load_state_dict(state_dict)
+        optimizer.load_state_dict(state["optimizer_state_dict"])
+        scheduler.load_state_dict(state["scheduler_state_dict"])
+        if "scaler_state_dict" in state:
+            scaler.load_state_dict(state["scaler_state_dict"])
+        global_step = state["global_step"]
+        best_val_loss = state.get("best_val_loss", float("inf"))
+        completed_micro = global_step * config["grad_accum"]
+        batches_to_skip = completed_micro % len(train_loader)
+        if batches_to_skip == 0 and global_step > 0:
+            initial_epoch = state["epoch"] + 1
         else:
-            model_filename = get_weights_file_path(config, config["preload"])
-
-        if model_filename and os.path.exists(model_filename):
-            print(f"Preloading model from: {model_filename}")
-            state = torch.load(model_filename, map_location=device)
-            state_dict = state["model_state_dict"]
-            ckpt_has_prefix = any(k.startswith("_orig_mod.") for k in state_dict.keys())
-            model_expects_prefix = next(iter(model.state_dict().keys())).startswith("_orig_mod.")
-
-            if ckpt_has_prefix and not model_expects_prefix:
-                print("Removing '_orig_mod.' prefix from compiled checkpoint...")
-                state_dict = {k.replace("_orig_mod.", ""): v for k, v in state_dict.items()}
-            elif not ckpt_has_prefix and model_expects_prefix:
-                print("Adding '_orig_mod.' prefix for torch.compile()...")
-                state_dict = {"_orig_mod." + k: v for k, v in state_dict.items()}
-            model.load_state_dict(state_dict)
-            optimizer.load_state_dict(state["optimizer_state_dict"])
-            # Ignore old scheduler state; reinitialize schedule at current global_step
-            if "scaler_state_dict" in state:
-                scaler.load_state_dict(state["scaler_state_dict"])
-            global_step = state["global_step"]
-            resume_state = state
-            if "best_val_loss" in state:
-                best_val_loss = state["best_val_loss"]
-            scheduler.current_step = global_step
-            scheduler._update_lr()
-            print(f"Resumed from epoch {state['epoch']}, global step {global_step}")
-        else:
-            print("Warning: No checkpoint found. Starting training from scratch.")
-
-    steps_per_epoch = len(train_dataloader)
-
-    if resume_state:
-        if steps_per_epoch > 0:
-            completed_batches = global_step % steps_per_epoch
-        else:
-            completed_batches = 0
-
-        if completed_batches == 0 and global_step != 0:
-            initial_epoch = resume_state["epoch"] + 1
-        else:
-            initial_epoch = resume_state["epoch"]
-            batches_to_skip = completed_batches
-
+            initial_epoch = state["epoch"]
         if batches_to_skip:
-            print(
-                f"Skipping the first {batches_to_skip} batches of epoch {initial_epoch:02d} to resume mid-epoch."
-            )
-    else:
-        initial_epoch = 0
-
-    loss_fn = nn.CrossEntropyLoss(
-        ignore_index=tokenizer_tgt.token_to_id("[PAD]"), label_smoothing=0.1
-    ).to(device)
+            print(f"Skipping first {batches_to_skip} batches of epoch {initial_epoch}")
 
     accumulation_counter = 0
+    t0 = time.time()
+    tokens_seen = 0
 
-    for epoch in range(initial_epoch, config["num_epochs"]):
+    for epoch in range(initial_epoch, config["epochs"]):
         model.train()
-        batch_iterator = tqdm(train_dataloader, desc=f"Processing epoch {epoch:02d}")
-        epoch_loss = 0.0
-        num_batches = 0
+        batch_iterator = tqdm(train_loader, desc=f"[{config['stage']}] epoch {epoch:02d}")
+        epoch_loss, num_batches = 0.0, 0
 
         for batch_index, batch in enumerate(batch_iterator):
             if epoch == initial_epoch and batches_to_skip and batch_index < batches_to_skip:
                 continue
 
-            encoder_input = batch["encoder_input"].to(device).long()
-            decoder_input = batch["decoder_input"].to(device).long()
-            encoder_mask = batch["encoder_mask"].to(device)
-            decoder_mask = batch["decoder_mask"].to(device)
-
-            with autocast("cuda"):
-                encoder_output = model.encode(encoder_input, encoder_mask)
-                decoder_output = model.decode(
-                    decoder_input, encoder_output, encoder_mask, decoder_mask
+            if config["stage"] == "dpo":
+                beta = config.get("beta", 0.1)
+                pol_c, pol_r, ref_c, ref_r = dpo_ref_and_policy_logps(model, ref_model, batch)
+                chosen_rewards = beta * (pol_c - ref_c)
+                rejected_rewards = beta * (pol_r - ref_r)
+                loss = (
+                    -F.logsigmoid(chosen_rewards - rejected_rewards).mean()
                 )
-                proj_output = model.project(decoder_output)
-                label = batch["label"].to(device).long()
-                loss = loss_fn(proj_output.view(-1, tokenizer_tgt.get_vocab_size()), label.view(-1))
+                acc = (chosen_rewards > rejected_rewards).float().mean().item()
+                margin = (chosen_rewards - rejected_rewards).mean().item()
+                tokens_seen += batch["chosen_input_ids"].numel() + batch["rejected_input_ids"].numel()
+            else:
+                input_ids = batch["input_ids"].to(device, non_blocking=True)
+                labels = batch["labels"].to(device, non_blocking=True)
+                with autocast("cuda"):
+                    logits, _ = model(input_ids)
+                    loss = lm_loss(logits, labels, vocab_size)
+                acc = margin = None
+                tokens_seen += input_ids.numel()
 
             if not torch.isfinite(loss):
                 optimizer.zero_grad(set_to_none=True)
                 continue
 
-            scaled_loss = loss / gradient_accumulation
+            scaled_loss = loss / config["grad_accum"]
             scaler.scale(scaled_loss).backward()
 
             epoch_loss += loss.item()
             num_batches += 1
             accumulation_counter += 1
 
-            batch_iterator.set_postfix(
-                {"loss": f"{loss.item():6.3f}", "lr": f"{scheduler.get_lr()[0]:.2e}"}
-            )
+            postfix = {"loss": f"{loss.item():.3f}", "lr": f"{scheduler.get_lr()[0]:.2e}"}
+            if acc is not None:
+                postfix["acc"] = f"{acc:.2f}"
+            batch_iterator.set_postfix(postfix)
 
-            writer.add_scalar("train loss", loss.item(), global_step)
-            writer.add_scalar("learning rate", scheduler.get_lr()[0], global_step)
-            writer.flush()
+            global_micro = global_step * config["grad_accum"] + accumulation_counter
+            writer.add_scalar("train loss", loss.item(), global_micro)
+            writer.add_scalar("learning rate", scheduler.get_lr()[0], global_micro)
+            if acc is not None:
+                writer.add_scalar("dpo accuracy", acc, global_micro)
+                writer.add_scalar("dpo margin", margin, global_micro)
 
-            if accumulation_counter % gradient_accumulation == 0:
+            if accumulation_counter % config["grad_accum"] == 0:
                 scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), config["grad_clip"])
                 scaler.step(optimizer)
                 scaler.update()
                 scheduler.step()
                 optimizer.zero_grad(set_to_none=True)
+                global_step += 1
+                accumulation_counter = 0
 
-            global_step += 1
+                if global_step % config["checkpoint_interval"] == 0:
+                    save_checkpoint(
+                        weights_dir / f"{config['stage']}_step_{global_step}.pt",
+                        model, optimizer, scheduler, scaler, global_step, epoch,
+                        best_val_loss, config,
+                    )
 
-            if global_step % config["checkpoint_interval"] == 0:
-                checkpoint_filename = get_weights_file_path(
-                    config, f"checkpoint_step_{global_step}"
-                )
-                torch.save(
-                    {
-                        "epoch": epoch,
-                        "model_state_dict": model.state_dict(),
-                        "optimizer_state_dict": optimizer.state_dict(),
-                        "scheduler_state_dict": scheduler.state_dict(),
-                        "scaler_state_dict": scaler.state_dict(),
-                        "global_step": global_step,
-                        "best_val_loss": best_val_loss,
-                    },
-                    checkpoint_filename,
-                )
-                print(f"\nCheckpoint saved at step {global_step}: {checkpoint_filename}")
+                if val_loader is not None and global_step % config["val_interval"] == 0:
+                    if config["stage"] == "dpo":
+                        val_loss = validate_dpo(model, ref_model, val_loader, config)
+                    else:
+                        val_loss = validate_lm(model, val_loader, vocab_size, device)
+                    writer.add_scalar("val loss", val_loss, global_step)
+                    if val_loss < best_val_loss:
+                        best_val_loss = val_loss
+                        save_checkpoint(
+                            weights_dir / f"{config['stage']}_best.pt",
+                            model, optimizer, scheduler, scaler, global_step, epoch,
+                            best_val_loss, config,
+                        )
+                        print(f"\nnew best val loss {best_val_loss:.4f} at step {global_step}")
 
-        # Handle any remaining accumulated gradients at end of epoch
-        if accumulation_counter % gradient_accumulation != 0:
+                writer.flush()
+
+        if accumulation_counter % config["grad_accum"] != 0:
             scaler.unscale_(optimizer)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), config["grad_clip"])
             scaler.step(optimizer)
             scaler.update()
             scheduler.step()
             optimizer.zero_grad(set_to_none=True)
+            global_step += 1
             accumulation_counter = 0
 
-        avg_epoch_loss = epoch_loss / num_batches if num_batches > 0 else 0
-        print(f"\nEpoch {epoch:02d} average loss: {avg_epoch_loss:.4f}")
-
-        # Run validation at the end of every epoch
-        run_validation(
-            model,
-            val_dataloader,
-            tokenizer_src,
-            tokenizer_tgt,
-            config["seq_len"],
-            device,
-            lambda msg: batch_iterator.write(msg),
-            global_step,
-            writer,
+        avg_epoch_loss = epoch_loss / max(1, num_batches)
+        elapsed = time.time() - t0
+        tok_per_s = tokens_seen / max(1e-6, elapsed)
+        print(
+            f"\nepoch {epoch:02d} avg loss: {avg_epoch_loss:.4f} | "
+            f"{global_step} optimizer steps | ~{tok_per_s:,.0f} tok/s"
         )
-
         writer.add_scalar("epoch avg loss", avg_epoch_loss, epoch)
 
-        # Save the model at the end of every epoch
-        model_filename = get_weights_file_path(config, f"{epoch:02d}")
-        torch.save(
-            {
-                "epoch": epoch,
-                "model_state_dict": model.state_dict(),
-                "optimizer_state_dict": optimizer.state_dict(),
-                "scheduler_state_dict": scheduler.state_dict(),
-                "scaler_state_dict": scaler.state_dict(),
-                "global_step": global_step,
-                "best_val_loss": best_val_loss,
-            },
-            model_filename,
-        )
+        improved = False
+        if val_loader is not None:
+            if config["stage"] == "dpo":
+                val_loss = validate_dpo(model, ref_model, val_loader, config)
+            else:
+                val_loss = validate_lm(model, val_loader, vocab_size, device)
+            writer.add_scalar("val loss", val_loss, global_step)
+            print(f"val loss: {val_loss:.4f}")
+            if val_loss < best_val_loss:
+                best_val_loss = val_loss
+                improved = True
+        else:
+            improved = True
 
-        # Best-model checkpointing based on epoch average loss
-        if avg_epoch_loss < best_val_loss:
-            best_val_loss = avg_epoch_loss
-            best_filename = get_weights_file_path(config, "best")
-            torch.save(
-                {
-                    "epoch": epoch,
-                    "model_state_dict": model.state_dict(),
-                    "optimizer_state_dict": optimizer.state_dict(),
-                    "scheduler_state_dict": scheduler.state_dict(),
-                    "scaler_state_dict": scaler.state_dict(),
-                    "global_step": global_step,
-                    "best_val_loss": best_val_loss,
-                },
-                best_filename,
+        save_checkpoint(
+            weights_dir / f"{config['stage']}_epoch_{epoch:02d}.pt",
+            model, optimizer, scheduler, scaler, global_step, epoch, best_val_loss, config,
+        )
+        if improved:
+            save_checkpoint(
+                weights_dir / f"{config['stage']}_best.pt",
+                model, optimizer, scheduler, scaler, global_step, epoch, best_val_loss, config,
             )
-            print(f"New best model saved (loss: {best_val_loss:.4f}): {best_filename}")
+
+        if config["stage"] == "sft":
+            model.eval()
+            sample_msgs = [
+                {"role": "system", "content": "You are Luna, a warm and gentle companion who talks like a poet and a storyteller."},
+                {"role": "user", "content": "I feel really low today."},
+            ]
+            reply, _ = generate(
+                model, tokenizer, sample_msgs, max_new_tokens=80,
+                temperature=0.8, top_p=0.9, device=device, max_seq_len=config["max_seq_len"],
+            )
+            print(f"sample reply: {reply}")
+            model.train()
+
+    writer.close()
+    print("training complete")
+
+
+@torch.no_grad()
+def validate_dpo(model, ref_model, val_loader, config):
+    device = next(model.parameters()).device
+    model.eval()
+    total, count = 0.0, 0
+    for batch in val_loader:
+        beta = config.get("beta", 0.1)
+        pol_c, pol_r, ref_c, ref_r = dpo_ref_and_policy_logps(model, ref_model, batch)
+        rewards_c = beta * (pol_c - ref_c)
+        rewards_r = beta * (pol_r - ref_r)
+        loss = -F.logsigmoid(rewards_c - rewards_r).mean()
+        total += loss.item()
+        count += 1
+    model.train()
+    return total / max(1, count)
 
 
 if __name__ == "__main__":
-    config = get_config()
-    train_model(config)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--stage", default="pretrain", choices=["pretrain", "sft", "dpo"])
+    args = parser.parse_args()
+    config = get_config(args.stage)
+    train(config)
+
