@@ -3,25 +3,32 @@ from pathlib import Path
 
 def get_config():
     return {
-        "batch_size": 8,
+        # ---- dataset / data pipeline ----
+        "datasource": "tinystories",
+        "vocab_size": 30000,
         "seq_len": 256,
+        "max_dataset_size": 500000,
+        # ---- model architecture (all REQUIRED by transformer_work) ----
         "d_model": 512,
-        "num_epochs": 20,
-        "lr": 5e-5,
+        "N": 6,
+        "h": 8,
+        "dropout": 0.1,
+        "d_ff": 2048,
+        # ---- optimization ----
+        "batch_size": 32,
+        "gradient_accumulation": 4,
+        "lr": 3e-4,
         "warmup_steps": 2000,
         "total_training_steps": 400000,
-        "gradient_accumulation": 16,
-        "lang_src": "en",
-        "lang_tgt": "bn",
-        "datasource": "banglanlp_nmt",
+        "num_epochs": 20,
+        # ---- checkpointing / logging ----
         "save_folder": "weights",
         "model_folder": "weights",
         "experiment_name": "runs/tmodel",
-        "tokenizer_file": "tokenizer{0}.json",
-        "model_basename": "t_model",
-        "preload": "latest",
+        "tokenizer_file": "tokenizer.json",
+        "model_basename": "slm_model",
+        "preload": "",
         "checkpoint_interval": 5000,
-        "max_dataset_size": 500000,
     }
 
 
